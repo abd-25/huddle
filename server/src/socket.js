@@ -140,6 +140,7 @@ export function initSocket(io) {
       socket.emit('call:peers', existing);
       socket.to('call:' + room).emit('call:peer-joined', { id: socket.id, ...peers.get(socket.id) });
     });
+    socket.on('call:heartbeat', () => {});
     socket.on('call:leave', () => leaveCall(socket, socket.data.callRoom));
     socket.on('call:signal', ({ to, data } = {}) => {
       const room = socket.data.callRoom;
