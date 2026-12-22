@@ -4,7 +4,18 @@ import { Mic, MicOff, Video, VideoOff, MonitorUp, PhoneOff, Copy, Users } from '
 import { socket } from '../socket.js';
 import { useApp } from '../state.jsx';
 
-const ICE = { iceServers: [{ urls: 'stun:stun.l.google.com:19302' }, { urls: 'stun:stun1.l.google.com:19302' }] };
+const turnUrls = (import.meta.env.VITE_TURN_URLS || '').split(',').map((url) => url.trim()).filter(Boolean);
+const ICE = {
+  iceServers: [
+    { urls: 'stun:stun.l.google.com:19302' },
+    { urls: 'stun:stun1.l.google.com:19302' },
+    ...(turnUrls.length ? [{
+      urls: turnUrls,
+      username: import.meta.env.VITE_TURN_USERNAME,
+      credential: import.meta.env.VITE_TURN_CREDENTIAL,
+    }] : []),
+  ],
+};
 
 function newRoomCode() {
   return crypto.randomUUID().replace(/-/g, '').slice(0, 12);
@@ -76,6 +87,7 @@ function Room({ room }) {
   const cameraTrack = useRef(null);
   const screenTrack = useRef(null);
   const pendingCandidates = useRef({});
+  const remoteStreams = useRef({});
   const callState = useRef({ muted: false, camOff: false });
 
   // camera preview
@@ -149,7 +161,13 @@ function Room({ room }) {
     const stream = localRef.current;
     stream?.getTracks().forEach((track) => pc.addTrack(track, stream));
     if (!stream?.getVideoTracks().length) pc.addTransceiver('video', { direction: 'sendrecv' });
-    pc.ontrack = (e) => setRemote((r) => ({ ...r, [id]: { ...r[id], name, stream: e.streams[0] } }));
+    pc.ontrack = (e) => {
+      const stream = e.streams?.[0] || (remoteStreams.current[id] ||= new MediaStream());
+      if (!e.streams?.[0] && !stream.getTracks().some((track) => track.id === e.track.id)) {
+        stream.addTrack(e.track);
+      }
+      setRemote((r) => ({ ...r, [id]: { ...r[id], name, stream } }));
+    };
     pc.onicecandidate = (e) => e.candidate && socket.emit('call:signal', { to: id, data: { candidate: e.candidate } });
     pc.onconnectionstatechange = () => {
       if (pc.connectionState === 'failed') setError(`Could not connect to ${name}. Try leaving and rejoining the meeting.`);
@@ -171,6 +189,7 @@ function Room({ room }) {
   const closePeer = (id) => {
     pcs.current[id]?.close(); delete pcs.current[id];
     delete pendingCandidates.current[id];
+    delete remoteStreams.current[id];
     setRemote((r) => { const n = { ...r }; delete n[id]; return n; });
   };
 
@@ -181,6 +200,10 @@ function Room({ room }) {
 
   useEffect(() => {
     if (phase !== 'live') return;
+    // Keep an active meeting's free Render WebSocket service from idling out.
+    const heartbeat = setInterval(() => {
+      if (socket.connected) socket.emit('call:heartbeat');
+    }, 30000);
     const onPeers = (list) => list.forEach((p) => makePeer(p.id, p.name, true, p));
     const onJoined = ({ id, name, muted, camOff }) => setRemote((r) => ({ ...r, [id]: { ...r[id], name, muted, camOff } }));
     const onLeft = ({ id }) => closePeer(id);
@@ -233,6 +256,7 @@ function Room({ room }) {
     setConnected(socket.connected);
     if (socket.connected) onConnect();
     return () => {
+      clearInterval(heartbeat);
       socket.emit('call:leave');
       socket.off('call:peers', onPeers);
       socket.off('call:peer-joined', onJoined);
